@@ -4,7 +4,7 @@ This implements the measurement boundary agreed for [#2](https://github.com/gaen
 
 ## What is counted
 
-Each generation request retains its model attempts separately, including a rejected rewrite and its original-request retry. The request's legacy token fields are the sum of those attempts; do not add the request total to its attempts again. Codex `/responses/compact` is forwarded unchanged and counted as model usage. Anthropic `count_tokens` estimates and model-list requests are outside consumed-token accounting.
+Each generation request retains its model attempts separately, including a rejected rewrite and its original-request retry. The request's legacy token fields are the sum of those attempts; do not add the request total to its attempts again. Codex requests to `/responses/compact` and `/responses` requests carrying a `compaction_trigger` are forwarded unchanged and counted as model compaction usage. Anthropic `count_tokens` estimates and model-list requests are outside consumed-token accounting.
 
 Jev usage is recorded independently of the validity of its decisions or HTTP success. A response with invalid answers can still report complete usage. A failed, cancelled, timed-out, or unobservable dispatch without usage is unknown, not free. A verified local rejection before dispatch, disabled evaluation, or a direct response that bypasses the model has no upstream attempt and contributes known zero for that component. Uninstrumented custom decision engines retain available legacy counts but cannot certify complete accounting.
 

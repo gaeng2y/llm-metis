@@ -66,7 +66,8 @@ export function extractState(request: JsonObject): AgentState {
     recentContext, recentToolCalls, availableTools: [...tools.values()],
     currentEffort: object(request.reasoning) && typeof request.reasoning.effort === 'string' ? request.reasoning.effort : undefined,
     toolChoice: request.tool_choice ?? 'auto',
-    incompleteHistory: Boolean(request.previous_response_id || request.conversation || items.some(i => i.type === 'item_reference') ||
+    incompleteHistory: Boolean(request.previous_response_id || request.conversation ||
+      items.some(i => i.type === 'item_reference' || i.type === 'compaction' || i.type === 'compaction_summary') ||
       (!userTask.trim() && hasImage(latestUserContent))),
     nativeEffort: items.some(i => i.type === 'configuration_update'),
     truncated: truncated || messages.length > 8 || items.length > 16,

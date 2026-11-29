@@ -1,45 +1,78 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { createServer } from 'node:http';
-import { mkdtemp,writeFile,rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
-import { join } from 'node:path';
-import { once } from 'node:events';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
-const exec=promisify(execFile);
-const dir=await mkdtemp(join(tmpdir(),'metis codex smoke '));
-const calls=[];
-const usage={input_tokens:20,output_tokens:3,total_tokens:23,input_tokens_details:{cached_tokens:0},output_tokens_details:{reasoning_tokens:0}};
-const server=createServer(async(req,res)=>{
- const chunks=[];for await(const chunk of req)chunks.push(chunk);
- const body=JSON.parse(Buffer.concat(chunks).toString()||'{}');
- calls.push({path:req.url,model:body.model,effort:body.reasoning?.effort,hasAuth:!!req.headers.authorization,questions:Object.keys(body.questions??{}),toolTypes:(body.tools??[]).map(t=>t.type),inputTypes:Array.isArray(body.input)?[...new Set(body.input.map(i=>i.type??i.role))]:[]});
- if(req.url==='/evaluate'){res.setHeader('content-type','application/json');res.end(JSON.stringify({answers:{tool:{type:'choice',choice:'passthrough',confidence:1},effort:{type:'choice',choice:'low',confidence:1}}}));return;}
- if(req.url?.includes('/models')){res.setHeader('content-type','application/json');res.end(JSON.stringify({models:[]}));return;}
- const item={id:'msg_fixture',type:'message',status:'completed',role:'assistant',content:[{type:'output_text',text:'fixture complete',annotations:[]}]};
- const response={id:'resp_fixture',object:'response',created_at:1,status:'completed',model:body.model,output:[item],usage};
- const events=[{type:'response.created',response:{...response,status:'in_progress',output:[]}},{type:'response.output_item.added',output_index:0,item:{...item,status:'in_progress',content:[]}},{type:'response.content_part.added',item_id:item.id,output_index:0,content_index:0,part:{type:'output_text',text:'',annotations:[]}},{type:'response.output_text.delta',item_id:item.id,output_index:0,content_index:0,delta:'fixture complete'},{type:'response.output_text.done',item_id:item.id,output_index:0,content_index:0,text:'fixture complete'},{type:'response.content_part.done',item_id:item.id,output_index:0,content_index:0,part:item.content[0]},{type:'response.output_item.done',output_index:0,item},{type:'response.completed',response}];
- res.setHeader('content-type','text/event-stream');res.end(events.map((e,i)=>`event: ${e.type}\ndata: ${JSON.stringify({...e,sequence_number:i})}\n\n`).join(''));
+import { file, fileContents, smoke, sse } from './smoke-fixture.mjs';
+
+const model = 'gpt-6-astra';
+const tool = 'exec';
+const callId = 'call_fixture_read';
+const encryptedSummary = 'fixture-encrypted-compaction-summary';
+const initialPrompt = 'Read the fixture file';
+const resumePrompt = 'Continue the compacted fixture session';
+const firstReply = 'Fixture read complete';
+const resumedReply = 'Compacted fixture continued';
+const command = JSON.stringify({ cmd: `cat ${file}` });
+const readCall = { type: 'custom_tool_call', id: 'ctc_read', call_id: callId, namespace: 'functions', name: tool,
+  input: `const result = await tools.exec_command(${command}); text(result.output);` };
+const message = (id, text) => ({ type: 'message', role: 'assistant', status: 'completed', id, content: [{ type: 'output_text', text, annotations: [] }] });
+
+function respond(res, body, step) {
+  assert.equal(body.model, model);
+  const items = [readCall, message('msg_read', firstReply), { type: 'compaction', encrypted_content: encryptedSummary }, message('msg_resume', resumedReply)];
+  const item = items[step];
+  assert.ok(item, 'unexpected Responses request');
+  const inputTokens = step === 1 ? 250_000 : 20;
+  const usage = { input_tokens: inputTokens, output_tokens: 3, total_tokens: inputTokens + 3, input_tokens_details: { cached_tokens: 0 }, output_tokens_details: { reasoning_tokens: 0 } };
+  const response = { id: `resp_fixture_${step}`, object: 'response', created_at: 1, status: 'completed', model, output: [item], usage };
+  const events = [{ type: 'response.created', response: { ...response, status: 'in_progress', output: [] } }];
+  if (item.type === 'message') {
+    const part = item.content[0];
+    events.push(
+      { type: 'response.output_item.added', output_index: 0, item: { ...item, status: 'in_progress', content: [] } },
+      { type: 'response.content_part.added', item_id: item.id, output_index: 0, content_index: 0, part: { ...part, text: '' } },
+      { type: 'response.output_text.delta', item_id: item.id, output_index: 0, content_index: 0, delta: part.text },
+      { type: 'response.output_text.done', item_id: item.id, output_index: 0, content_index: 0, text: part.text },
+      { type: 'response.content_part.done', item_id: item.id, output_index: 0, content_index: 0, part },
+    );
+  }
+  events.push({ type: 'response.output_item.done', output_index: 0, item }, { type: 'response.completed', response });
+  sse(res, events.map((event, sequence_number) => ({ ...event, sequence_number })));
+}
+
+await smoke({
+  client: 'codex', tool, respond,
+  async verify({ launch, requests, evaluations, routing, metrics }) {
+    const options = ['--skip-git-repo-check', '--json', '--model', model,
+      '-c', 'model_reasoning_effort="high"', '-c', 'sandbox_mode="read-only"', '-c', 'approval_policy="never"',
+      '-c', 'model_auto_compact_token_limit=200000', '-c', 'model_post_turn_compact_threshold_percent=0',
+      '-c', 'model_providers.metis.capabilities.remote_compaction="v2"'];
+    const initial = (await launch('exec', ...options, initialPrompt)).trim().split('\n').map(line => JSON.parse(line));
+    const sessionId = initial.find(event => event.type === 'thread.started')?.thread_id;
+    assert.ok(sessionId, 'Codex did not save a session ID');
+    assert.ok(initial.some(event => event.item?.type === 'agent_message' && event.item.text === firstReply));
+    assert.equal(initial.at(-1).type, 'turn.completed');
+
+    const resumed = (await launch('exec', 'resume', ...options, sessionId, resumePrompt)).trim().split('\n').map(line => JSON.parse(line));
+    assert.equal(resumed.find(event => event.type === 'thread.started')?.thread_id, sessionId);
+    assert.ok(resumed.some(event => event.item?.type === 'agent_message' && event.item.text === resumedReply));
+    assert.equal(resumed.at(-1).type, 'turn.completed');
+    assert.equal(requests.length, 4);
+
+    const toolResult = requests[1].input.find(item => item.type === 'custom_tool_call_output' && item.call_id === callId);
+    assert.ok(toolResult && JSON.stringify(toolResult.output).includes(fileContents), 'Codex did not return the fixture read result for this call');
+    assert.ok(requests[2].input.some(item => item.type === 'compaction_trigger'), 'resumed Codex did not request Responses compaction');
+    assert.ok(JSON.stringify(requests[2].input).includes(firstReply), 'compaction did not receive the resumed history');
+    assert.equal(requests[3].input.find(item => item.type === 'compaction')?.encrypted_content, encryptedSummary);
+    assert.ok(JSON.stringify(requests[3].input).includes(resumePrompt), 'resumed prompt is missing after compaction');
+
+    const enabled = routing === 'on';
+    assert.deepEqual(requests[0].tool_choice, enabled ? { type: 'custom', name: tool } : 'auto');
+    assert.deepEqual(requests.map(request => request.reasoning.effort), enabled ? ['low', 'low', 'high', 'high'] : ['high', 'high', 'high', 'high']);
+    assert.equal(evaluations.length, enabled ? 2 : 0);
+    const snapshot = await metrics();
+    assert.deepEqual(snapshot.requests.map(request => request.jevCalled), [enabled, enabled, false, false]);
+    assert.deepEqual(snapshot.requests.map(request => request.kind), ['generation', 'generation', 'compaction', 'generation']);
+    if (enabled) assert.equal(snapshot.requests[3].reason, 'incomplete_history');
+    assert.equal(snapshot.tasks.length, 2);
+    assert.deepEqual(snapshot.requests.map(request => request.taskId), snapshot.tasks.flatMap(task => [task.id, task.id]));
+    assert.ok(snapshot.requests.every(request => request.outcome === 'completed'));
+  },
 });
-server.listen(0,'127.0.0.1');await once(server,'listening');
-const picker=createServer();picker.listen(0,'127.0.0.1');await once(picker,'listening');const port=picker.address().port;await new Promise(r=>picker.close(r));
-const env={PATH:process.env.PATH,HOME:dir,METIS_CONFIG:join(dir,'metis.json'),CODEX_HOME:dir,METIS_STATE_DIR:join(dir,'state'),METIS_PORT:String(port),UPSTREAM_BASE_URL:`http://127.0.0.1:${server.address().port}/v1`,OPENAI_BASE_URL:`http://127.0.0.1:${server.address().port}/v1`,OPENROUTER_API_KEY:'test-not-real',METIS_URL:`http://127.0.0.1:${server.address().port}/evaluate`,METIS_CODEX_BIN:process.env.METIS_CODEX_BIN??'codex'};
-if(process.platform==='win32')Object.assign(env,{SystemRoot:process.env.SystemRoot,COMSPEC:process.env.COMSPEC,PATHEXT:process.env.PATHEXT,USERPROFILE:dir,LOCALAPPDATA:dir,APPDATA:dir,TEMP:dir,TMP:dir});
-await writeFile(join(dir,'config.toml'),`openai_base_url = "http://127.0.0.1:${server.address().port}/v1"\nchatgpt_base_url = "http://127.0.0.1:${server.address().port}"\n`);
-await writeFile(join(dir,'auth.json'),JSON.stringify({auth_mode:'apikey',OPENAI_API_KEY:'test-not-real'}),{mode:0o600});
-const bin=fileURLToPath(new URL('../bin/metis-codex.mjs',import.meta.url));
-try{
- const pending=exec(process.execPath,[bin,'--','exec','--skip-git-repo-check','--model','gpt-6-astra','-c','model_reasoning_effort="high"','Reply with fixture complete'],{env,cwd:dir,timeout:30000,maxBuffer:1000000});
- pending.child.stdin.end();
- const result=await pending;
- assert.ok(result.stdout.includes('fixture complete'));
- assert.equal(calls.filter(c=>c.path==='/evaluate').length,1);
- assert.equal(calls.find(c=>c.path==='/evaluate')?.model,'typesafe/jev-1.13');
- const modelCall=calls.find(c=>c.path==='/v1/responses');
- assert.equal(modelCall?.model,'gpt-6-astra');
- assert.equal(modelCall?.effort,'low');
- assert.equal(modelCall?.hasAuth,true);
- console.log('Installed Codex: gateway selected, one Jev call, high -> low effort, SSE completed.');
-}catch(e){console.log(JSON.stringify({ok:false,message:e.message,stdout:e.stdout?.slice(-500),stderr:e.stderr?.slice(-2000),calls},null,2));process.exitCode=1;}
-finally{await exec(process.execPath,[bin,'--stop'],{env,cwd:dir,timeout:10000}).catch(()=>{});server.closeAllConnections();await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});}
