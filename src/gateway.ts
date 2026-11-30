@@ -103,7 +103,7 @@ export function createGateway({ config, token, engine, onStop }: { config: Confi
     const anthropic = url.pathname.startsWith('/anthropic/');
     const path = claudePath ? claudePath[3]! : anthropic ? url.pathname.slice('/anthropic'.length) : url.pathname.replace(/^\/v1(?=\/|$)/, '');
     if (anthropic ? !(req.method === 'POST' && ['/v1/messages','/v1/messages/count_tokens'].includes(path)) : !(req.method === 'POST' && ['/responses','/responses/compact'].includes(path)) && !(req.method === 'GET' && path === '/models')) return json(res, 404, { error: 'Unsupported endpoint' });
-    const isGeneration = path === '/responses' || path === '/v1/messages';
+    let isGeneration = path === '/responses' || path === '/v1/messages';
     const isMetered = isGeneration || path === '/responses/compact';
     const task = claudePath?.[2] ?? req.headers['x-metis-task-id'];
     const taskId = typeof task === 'string' && /^[\w-]{1,80}$/.test(task) ? task : undefined;
@@ -125,6 +125,9 @@ export function createGateway({ config, token, engine, onStop }: { config: Confi
     try {
       const bytes = req.method === 'POST' ? await readBody(req) : undefined;
       parsed = bytes ? parseBody(bytes, req.headers['content-encoding']) : undefined;
+      if (path === '/responses' && Array.isArray(parsed?.input) && parsed.input.some(item => object(item) && item.type === 'compaction_trigger')) {
+        isGeneration = false;
+      }
       route.request = parsed ?? {};
       if (isGeneration && parsed) {
         if (engine || cfg.jevApiKey) route = await control(parsed, engine ?? new JevDecisionEngine(cfg), cfg, abort.signal, protocol);

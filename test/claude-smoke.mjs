@@ -1,55 +1,76 @@
 import assert from 'node:assert/strict';
-import { fileURLToPath } from 'node:url';
-import { createServer } from 'node:http';
-import { mkdtemp, rm } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
-import { once } from 'node:events';
-import { execFile } from 'node:child_process';
-import { promisify } from 'node:util';
+import { file, fileContents, json, smoke, sse } from './smoke-fixture.mjs';
 
-const exec=promisify(execFile);
-const dir=await mkdtemp(join(tmpdir(),'metis claude smoke '));
-const calls=[];
-const server=createServer(async(req,res)=>{
-  const chunks=[];for await(const chunk of req)chunks.push(chunk);
-  const body=JSON.parse(Buffer.concat(chunks).toString()||'{}');
-  calls.push({path:req.url,model:body.model,effort:body.output_config?.effort,hasAuth:!!req.headers['x-api-key'],questions:Object.keys(body.questions??{})});
-  res.setHeader('content-type','application/json');
-  if(req.url==='/evaluate'){res.end(JSON.stringify({answers:{tool:{type:'choice',choice:'passthrough',confidence:1},effort:{type:'choice',choice:'low',confidence:1}}}));return;}
-  if(req.url?.startsWith('/v1/messages/count_tokens')){res.end(JSON.stringify({input_tokens:20}));return;}
-  if(!req.url?.startsWith('/v1/messages')){res.writeHead(404);res.end('{}');return;}
-  const message={id:'msg_fixture',type:'message',role:'assistant',model:body.model,content:[],stop_reason:null,stop_sequence:null,usage:{input_tokens:20,output_tokens:1,cache_creation_input_tokens:0,cache_read_input_tokens:0}};
-  const events=[
-    {type:'message_start',message},
-    {type:'content_block_start',index:0,content_block:{type:'text',text:''}},
-    {type:'content_block_delta',index:0,delta:{type:'text_delta',text:'fixture complete'}},
-    {type:'content_block_stop',index:0},
-    {type:'message_delta',delta:{stop_reason:'end_turn',stop_sequence:null},usage:{output_tokens:3}},
-    {type:'message_stop'},
-  ];
-  res.setHeader('content-type','text/event-stream');res.end(events.map(e=>`event: ${e.type}\ndata: ${JSON.stringify(e)}\n\n`).join(''));
+const model = 'claude-sonnet-4-6';
+const tool = 'Read';
+const callId = 'toolu_fixture_read';
+const firstReply = 'Fixture read complete';
+const summary = 'Fixture session summary after reading the file';
+const resumedReply = 'Compacted fixture continued';
+const initialPrompt = 'Read the fixture file';
+const resumePrompt = 'Continue the compacted fixture session';
+
+function respond(res, body, step, dir) {
+  assert.equal(body.model, model);
+  assert.ok(step < 4, 'unexpected Messages request');
+  const read = step === 0;
+  const toolInput = { file_path: join(dir, file) };
+  const text = [null, firstReply, `<summary>${summary}</summary>`, resumedReply][step];
+  const content = read ? { type: 'tool_use', id: callId, name: tool, input: {} } : { type: 'text', text: '' };
+  const delta = read ? { type: 'input_json_delta', partial_json: JSON.stringify(toolInput) } : { type: 'text_delta', text };
+  const usage = { input_tokens: 20, output_tokens: 3, cache_creation_input_tokens: 0, cache_read_input_tokens: 0 };
+  const message = { id: `msg_fixture_${step}`, type: 'message', role: 'assistant', model, content: [], stop_reason: null, stop_sequence: null, usage };
+  const stopReason = read ? 'tool_use' : 'end_turn';
+  if (!body.stream) {
+    const block = read ? { ...content, input: toolInput } : { ...content, text };
+    return json(res, { ...message, content: [block], stop_reason: stopReason });
+  }
+  sse(res, [
+    { type: 'message_start', message },
+    { type: 'content_block_start', index: 0, content_block: content },
+    { type: 'content_block_delta', index: 0, delta },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { output_tokens: usage.output_tokens } },
+    { type: 'message_stop' },
+  ]);
+}
+
+await smoke({
+  client: 'claude', tool, respond,
+  async verify({ launch, requests, evaluations, routing, metrics }) {
+    const options = ['--bare', '-p', '--model', model, '--effort', 'high', '--tools', tool,
+      '--allowedTools', tool, '--permission-mode', 'dontAsk', '--output-format', 'json'];
+    const initial = JSON.parse(await launch(...options, '--', initialPrompt));
+    assert.equal(initial.result, firstReply);
+    const sessionId = initial.session_id;
+    assert.ok(sessionId, 'Claude did not save a session ID');
+
+    const compacted = JSON.parse(await launch(...options, '--resume', sessionId, '--', '/compact'));
+    assert.equal(compacted.is_error, false);
+    assert.equal(compacted.session_id, sessionId);
+    const resumed = JSON.parse(await launch(...options, '--resume', sessionId, '--', resumePrompt));
+    assert.equal(resumed.result, resumedReply);
+    assert.equal(resumed.session_id, sessionId);
+    assert.equal(requests.length, 4);
+
+    const contents = body => body.messages.flatMap(({ content }) => typeof content === 'string' ? [{ type: 'text', text: content }] : content);
+    const toolResult = contents(requests[1]).find(item => item.type === 'tool_result' && item.tool_use_id === callId);
+    assert.ok(toolResult && !toolResult.is_error && JSON.stringify(toolResult.content).includes(fileContents), 'Claude did not return the fixture read result for this call');
+    assert.ok(JSON.stringify(requests[2].messages).includes(initialPrompt));
+    assert.ok(contents(requests[2]).some(item => item.type === 'tool_result' && item.tool_use_id === callId), 'compaction did not receive the resumed tool history');
+    assert.ok(JSON.stringify(requests[3].messages).includes(summary), 'Claude did not carry the local compacted summary into the resumed request');
+    assert.ok(JSON.stringify(requests[3].messages).includes(resumePrompt));
+
+    const enabled = routing === 'on';
+    assert.ok(requests.every(request => request.thinking.type === 'adaptive' && request.tool_choice === undefined));
+    assert.ok(requests.every(request => request.output_config.effort === (enabled ? 'low' : 'high')));
+    assert.equal(evaluations.length, enabled ? 4 : 0);
+    const snapshot = await metrics();
+    assert.equal(snapshot.requests[0].selectedTool, enabled ? tool : undefined);
+    assert.ok(snapshot.requests.every(request => request.jevCalled === enabled && request.mode === 'passthrough' && request.outcome === 'completed'));
+    assert.equal(snapshot.tasks.length, 3);
+    const [read, compact, resume] = snapshot.tasks.map(task => task.id);
+    assert.deepEqual(snapshot.requests.map(request => request.taskId), [read, read, compact, resume]);
+  },
 });
-server.listen(0,'127.0.0.1');await once(server,'listening');
-const picker=createServer();picker.listen(0,'127.0.0.1');await once(picker,'listening');
-const port=picker.address().port;await new Promise(r=>picker.close(r));
-const upstream=`http://127.0.0.1:${server.address().port}`;
-const env={PATH:process.env.PATH,HOME:dir,CLAUDE_CONFIG_DIR:join(dir,'claude'),METIS_CONFIG:join(dir,'metis.json'),METIS_STATE_DIR:join(dir,'state'),METIS_PORT:String(port),
-  METIS_ANTHROPIC_BASE_URL:upstream,ANTHROPIC_BASE_URL:upstream,ANTHROPIC_API_KEY:'test-not-real',
-  OPENROUTER_API_KEY:'test-not-real',METIS_URL:`${upstream}/evaluate`,METIS_CLAUDE_BIN:process.env.METIS_CLAUDE_BIN??'claude',
-  CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:'1',DISABLE_AUTOUPDATER:'1'};
-if(process.platform==='win32')Object.assign(env,{SystemRoot:process.env.SystemRoot,COMSPEC:process.env.COMSPEC,PATHEXT:process.env.PATHEXT,USERPROFILE:dir,LOCALAPPDATA:dir,APPDATA:dir,TEMP:dir,TMP:dir});
-const bin=fileURLToPath(new URL('../bin/metis-claude.mjs',import.meta.url));
-try{
-  // Bare mode avoids user hooks, plugin setup, keychain reads, and background prefetches.
-  const pending=exec(process.execPath,[bin,'--','--bare','-p','--no-session-persistence','--model','claude-sonnet-4-6','--effort','high','--tools','','--','Reply with fixture complete'],{env,cwd:dir,timeout:30000,maxBuffer:1000000});
-  pending.child.stdin.end();
-  const result=await pending;
-  assert.ok(result.stdout.includes('fixture complete'));
-  assert.equal(calls.filter(c=>c.path==='/evaluate').length,1);
-  const modelCall=calls.find(c=>c.path?.startsWith('/v1/messages')&&!c.path.includes('count_tokens'));
-  assert.equal(modelCall?.model,'claude-sonnet-4-6');
-  assert.equal(modelCall?.effort,'low');assert.equal(modelCall?.hasAuth,true);
-  console.log('Installed Claude Code: gateway selected, one Jev call, high -> low effort, SSE completed.');
-}catch(e){console.log(JSON.stringify({ok:false,message:e.message,stdout:e.stdout?.slice(-500),stderr:e.stderr?.slice(-2000),calls},null,2));process.exitCode=1;}
-finally{await exec(process.execPath,[bin,'--stop'],{env,cwd:dir,timeout:10000}).catch(()=>{});server.closeAllConnections();await new Promise(r=>server.close(r));await rm(dir,{recursive:true,force:true});}

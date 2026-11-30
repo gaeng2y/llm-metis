@@ -146,19 +146,45 @@ test('compaction is metered without evaluation or generation-routing observation
   let received; let evaluations = 0;
   const gw = await setup(t, async (req, res) => {
     received = { path: req.url, body: await read(req), taskHeader: req.headers['x-metis-task-id'] };
-    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ object: 'response.compaction', usage }));
+    const object = req.url.endsWith('/compact') ? 'response.compaction' : 'response';
+    res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ object, usage }));
   }, { engine: { decide: async () => { evaluations++; return decision; } } });
-  const raw = JSON.stringify(body, null, 2);
-  const response = await fetch(`${gw.url}/v1/responses/compact`, { method: 'POST', headers: { ...headers, 'x-metis-task-id': 'compact-task' }, body: raw });
-  assert.equal(response.status, 200); await response.text();
-  assert.deepEqual(received, { path: '/base/responses/compact', body: raw, taskHeader: undefined });
+  for (const [path, request] of [
+    ['/responses/compact', body],
+    ['/responses', { ...body, input: [{ role: 'user', content: body.input }, { type: 'compaction_trigger' }] }],
+  ]) {
+    const raw = JSON.stringify(request, null, 2);
+    const response = await fetch(`${gw.url}/v1${path}`, { method: 'POST', headers: { ...headers, 'x-metis-task-id': 'compact-task' }, body: raw });
+    assert.equal(response.status, 200); await response.text();
+    assert.deepEqual(received, { path: `/base${path}`, body: raw, taskHeader: undefined });
+    const metric = gw.metrics.snapshot().requests.at(-1);
+    assert.equal(metric.taskId, 'compact-task'); assert.equal(metric.kind, 'compaction');
+    assert.equal(metric.inputTokens, 90); assert.equal(metric.modelAttempts[0].complete, true);
+  }
   assert.equal(evaluations, 0);
-  const metric = gw.metrics.snapshot().requests[0];
-  assert.equal(metric.taskId, 'compact-task'); assert.equal(metric.kind, 'compaction');
-  assert.equal(metric.inputTokens, 90); assert.equal(metric.modelAttempts[0].complete, true);
-  assert.equal(gw.metrics.snapshot().usage.model.knownTotalTokens, 100);
+  assert.equal(gw.metrics.snapshot().usage.model.knownTotalTokens, 200);
   assert.equal(gw.metrics.observations().retainedRequests, 0);
   assert.equal(gw.metrics.observations().routing.appliedDenominator, 0);
+});
+
+test('opaque compaction history is forwarded unchanged on Responses and Messages continuations', async t => {
+  let received; let evaluations = 0;
+  const gw = await setup(t, async (req, res) => { received = await read(req); res.end('{}'); }, {
+    engine: { decide: async () => { evaluations++; return decision; } },
+  });
+  const followUp = { role: 'user', content: 'Continue after compaction' };
+  for (const [path, request] of [
+    ...['compaction', 'compaction_summary'].map(type => ['/v1/responses', { ...body, input: [{ type, encrypted_content: 'opaque-summary' }, followUp] }]),
+    ['/anthropic/v1/messages', { model: 'claude-sonnet-4-6', max_tokens: 100, output_config: { effort: 'high' },
+      messages: [{ role: 'assistant', content: [{ type: 'compaction', content: 'opaque-summary' }] }, followUp] }],
+  ]) {
+    const raw = JSON.stringify(request, null, 2);
+    const response = await fetch(`${gw.url}${path}`, { method: 'POST', headers, body: raw });
+    assert.equal(response.status, 200); await response.text();
+    assert.equal(received, raw);
+    assert.equal(gw.metrics.snapshot().requests.at(-1).reason, 'incomplete_history');
+  }
+  assert.equal(evaluations, 0);
 });
 
 test('SSE arrives before completion; multiline and split events yield usage', async t => {
