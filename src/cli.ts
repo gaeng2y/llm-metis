@@ -1,8 +1,9 @@
-import { spawn, type ChildProcess } from 'node:child_process';
+import { execFile, spawn, type ChildProcess } from 'node:child_process';
 import { randomBytes, randomUUID } from 'node:crypto';
-import { mkdir, readFile, rename, unlink, rmdir } from 'node:fs/promises';
+import { lstat, mkdir, readFile, realpath, stat, rename, unlink, rmdir } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { fileURLToPath } from 'node:url';
 import { once } from 'node:events';
 import { setTimeout as delay } from 'node:timers/promises';
@@ -141,6 +142,49 @@ Nonempty METIS_PROVIDER and API keys in the environment/local .env override save
 METIS_STATE_DIR and METIS_PORT select an independent local instance.
 No arguments launches Codex; the gateway remains running until --stop.`;
 
+async function claudeRootLocalSettings(): Promise<string | undefined> {
+  if (process.platform === 'win32' || !process.getuid) return;
+  const uid = process.getuid();
+  const home = await realpath(homedir()).catch(() => resolve(homedir()));
+  const ownedCheckout = async (root: string) => {
+    if (root === home) return false;
+    for (const path of [root, join(root, '.git'), join(root, '.claude')]) {
+      try {
+        const entry = await lstat(path);
+        if (entry.uid !== uid || (entry.isSymbolicLink() && (await stat(path)).uid !== uid)) return false;
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === 'ENOENT' && path === join(root, '.claude')) continue;
+        return false;
+      }
+    }
+    return true;
+  };
+  // Resolve the launch directory even when invoked from a Git hook with its own GIT_DIR.
+  const gitEnv = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('GIT_')));
+  const git = (args: string[]) => promisify(execFile)('git', args, { env: { ...gitEnv, LC_ALL: 'C' }, timeout: 5000 });
+  try {
+    const result = await git(['rev-parse', '--show-toplevel']);
+    let root = result.stdout.replace(/\n$/, '');
+    if (!await ownedCheckout(root)) return;
+    if ((await stat(join(root, '.git'))).isFile()) {
+      const { stdout } = await git(['worktree', 'list', '--porcelain', '-z']);
+      const [primary, ...linked] = stdout.split('\0\0');
+      // A separate git directory also uses a .git file, but its checkout is not a linked worktree.
+      if (linked.some(record => record.startsWith(`worktree ${root}\0`))) {
+        const [path, kind] = primary!.split('\0', 2);
+        if (!path?.startsWith('worktree ') || kind === 'bare') return;
+        root = path.slice('worktree '.length);
+        if (!await ownedCheckout(root)) return;
+      }
+    }
+    if (root !== process.cwd()) return join(root, '.claude', 'settings.local.json');
+  } catch (error) {
+    const failure = error as NodeJS.ErrnoException & { stderr?: string };
+    if (failure.code === 'ENOENT' || /not a git repository|dubious ownership|must be run in a work tree/.test(failure.stderr ?? '')) return;
+    throw Error('Cannot resolve Claude local settings from the Git checkout.');
+  }
+}
+
 async function claudeArguments(args: string[], env: NodeJS.ProcessEnv, file: string, baseUrl: string, token: string, taskId: string) {
   const forwarded: string[] = [];
   let settings: Record<string, unknown> = {};
@@ -170,6 +214,10 @@ async function claudeArguments(args: string[], env: NodeJS.ProcessEnv, file: str
     ['project', resolve('.claude/settings.json')],
     ['local', resolve('.claude/settings.local.json')],
   ];
+  if (sources.includes('local')) {
+    const rootLocal = await claudeRootLocalSettings();
+    if (rootLocal) files.push(['local', rootLocal]);
+  }
   for (const [source, path] of files) if (sources.includes(source!)) {
     try {
       const saved: unknown = JSON.parse(await readFile(path!, 'utf8'));

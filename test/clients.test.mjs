@@ -1,9 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
-import { mkdtemp, mkdir, readFile, writeFile, readdir, realpath, stat, unlink, rmdir, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, readFile, writeFile, readdir, realpath, stat, symlink, unlink, rmdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -228,6 +228,58 @@ test('Claude refuses cloud backend flags from the environment and regular settin
     await rm(file);
   }
   await assert.rejects(stat(f.env.METIS_TEST_CAPTURE), { code: 'ENOENT' });
+  assert.deepEqual((await readdir(f.env.METIS_STATE_DIR)).filter(file => file.startsWith('claude-')), []);
+});
+
+test('Claude resolves local backend settings from the main checkout and honors source precedence', async t => {
+  const f = await fixture(t);
+  const git = (...args) => execFileSync('git', ['-C', f.project, ...args], { env: f.env, stdio: 'pipe' });
+  git('init', '-q');
+  git('-c', 'user.name=Fixture', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false',
+    'commit', '-qm', 'fixture', '--allow-empty');
+  const linked = join(f.dir, 'linked checkout');
+  git('worktree', 'add', '-q', '--detach', linked);
+  const nested = join(f.project, 'sub');
+  const linkedSub = join(linked, 'sub');
+  await Promise.all([nested, linkedSub].map(path => mkdir(path)));
+  const local = async (dir, value) => {
+    const folder = join(dir, '.claude');
+    await mkdir(folder, { recursive: true });
+    await writeFile(join(folder, 'settings.local.json'), JSON.stringify({ env: { CLAUDE_CODE_USE_VERTEX: value } }));
+  };
+  const launch = (cwd, args = [], env = f.env) => run('claude', args, env, cwd);
+  const rejected = result => {
+    assert.notEqual(result.code, 0, 'Claude should not launch with Vertex enabled');
+    assert.match(result.stderr, /Anthropic Messages API/);
+  };
+  await local(f.project, '1');
+  const separate = join(f.dir, 'separate checkout');
+  git('init', '-q', '--separate-git-dir', join(f.dir, 'git metadata'), separate);
+  await local(separate, '1');
+  const separateSub = join(separate, 'sub');
+  await mkdir(separateSub);
+  for (const cwd of [nested, linked, linkedSub, separateSub]) {
+    const result = await launch(cwd);
+    if (process.platform === 'win32') success(result);
+    else rejected(result);
+  }
+  if (process.getuid && process.getuid() !== (await stat('/')).uid) {
+    // The linked checkout is ours, but its .claude target belongs to another user.
+    const entry = join(linked, '.claude');
+    await symlink('/', entry);
+    success(await launch(linkedSub));
+    await unlink(entry);
+  }
+  success(await launch(nested, ['--setting-sources=user,project']));
+  success(await launch(nested, ['--settings', '{"env":{"CLAUDE_CODE_USE_VERTEX":"0"}}']));
+  success(await launch(nested, [], { ...f.env, HOME: f.project, USERPROFILE: f.project }));
+  await local(nested, '1');
+  await local(f.project, '0');
+  const merged = await launch(nested, [], { ...f.env, CLAUDE_CODE_USE_VERTEX: '1' });
+  if (process.platform === 'win32') rejected(merged);
+  else success(merged);
+  await unlink(join(f.project, '.claude', 'settings.local.json'));
+  rejected(await launch(nested));
   assert.deepEqual((await readdir(f.env.METIS_STATE_DIR)).filter(file => file.startsWith('claude-')), []);
 });
 
